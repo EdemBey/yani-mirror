@@ -1,7 +1,7 @@
 // Static mirror of the api.yani.tv data plugin/yummyani.js needs. Resumable: every run lists the catalogue
 // (100 titles a request), fetches the full records that are new/changed/airing/old as far as the time budget goes,
-// then rewrites the sharded JSON under --out. The state lives in --out/state.json (the data branch carries it between runs).
-//   node tools/yani-mirror.mjs --out DIR [--max-minutes 300] [--pages N] [--recs-top 4000] [--rps 1]
+// then rewrites the sharded JSON (records a/, recommendations r/, videos v/, id indexes i/, search s/, section lists l/, feed, random pool) under --out. The state lives in --out/state.json (the data branch carries it between runs).
+//   node tools/yani-mirror.mjs --out DIR [--max-minutes 300] [--pages N] [--recs-top N] [--rps 1]
 // HTTPS_PROXY (with NODE_USE_ENV_PROXY=1, Node 24) routes it through WARP. Sharding comes from plugin/yummyani.js itself.
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, existsSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -11,7 +11,7 @@ import { dirname, join, relative } from 'node:path';
 const src = readFileSync(fileURLToPath(new URL('../plugin/yummyani.js', import.meta.url)), 'utf8');
 const cut = (a, b) => { const i = src.indexOf(a), j = src.indexOf(b, i); if (i < 0 || j < i) throw new Error('plugin block not found: ' + a); return src.slice(i, j); };
 export const P = new Function(cut('// MIRROR-PURE-BEGIN', '// MIRROR-PURE-END') +
-  'return { fnv, pad, normTitle, recordFile, recsFile, indexFile, searchFile, listFile, mirrorPlan, mirrorFresh, seasonQuery, MIRROR_ID_SHARDS };')();
+  'return { fnv, pad, normTitle, recordFile, recsFile, videosFile, indexFile, searchFile, listFile, mirrorPlan, seasonQuery, MIRROR_ID_SHARDS, MIRROR_LIST_CHUNK };')();
 export const SECTIONS = new Function('return ' + /var SECTIONS = (\[[\s\S]*?\n {2}\]);/.exec(src)[1])();
 
 const DAY = 86400;
@@ -34,15 +34,29 @@ export function slimItem(a) {
   return o;
 }
 
-// The full record (`/anime/<url>?need_videos=false`), stamped with the fetch time.
+// The full record (`/anime/<url>?need_videos=false`), stamped with the fetch time: everything the plugins read; the heavy rest
+// (creators, random_screenshots, the *_count counters, poster sizes) is dropped.
 export function slimRecord(a, now) {
   const o = slimItem(a);
+  o.description = a.description || '';
   o.other_titles = a.other_titles || [];
-  o.episodes = { count: a.episodes?.count || 0, aired: a.episodes?.aired || 0 };
+  o.episodes = { count: a.episodes?.count || 0, aired: a.episodes?.aired || 0, next_date: a.episodes?.next_date || 0, prev_date: a.episodes?.prev_date || 0 };
+  o.genres = (a.genres || []).map((g) => ({ id: g.id, title: g.title, alias: g.alias }));
+  o.studios = (a.studios || []).map((x) => ({ id: x.id, title: x.title }));
+  if (a.season != null) o.season = a.season;
+  if (a.min_age) o.min_age = { value: a.min_age.value, title: a.min_age.title };
+  if (a.duration != null) o.duration = a.duration;
+  if (a.original != null) o.original = a.original;
+  if (a.views != null) o.views = a.views;
   o.viewing_order = (a.viewing_order || []).map(slimItem);
   o._t = Math.floor(now);
   return o;
 }
+
+// `/anime/<id>/videos`: the uploads that carry YummyAnime's skip timings. online_mod's kodikTimings reads only Kodik uploads:
+// number, player, dubbing, skips (opening/ending {time, length}); index and duration ride along. The rest (iframe, author, views) is dropped.
+export const slimVideos = (list) => (list || []).filter((v) => /kodik/i.test(v.data?.player)).map((v) => ({ number: String(v.number), index: v.index,
+  duration: v.duration, data: { player: v.data.player, dubbing: v.data.dubbing }, skips: v.skips || { opening: null, ending: null } }));
 
 // What a listing row says that can change the full record; views/rating/top move daily and don't count.
 export const listHash = (a) => createHash('sha1').update(JSON.stringify([a.title, a.year, a.type?.alias, a.anime_status?.alias,
@@ -65,11 +79,13 @@ export function planFull(listed, have, now, staleDays = 25, forced = new Set()) 
   return groups.flatMap((g) => g.sort((a, b) => views(b) - views(a) || a - b));
 }
 
-// Recommendations only for the popular head: ids (most viewed first) without them or older than maxDays.
-export function planRecs(listed, recs, now, top, maxDays = 30) {
+// Recommendations and videos (`store`: id -> {_t}): ids (most viewed first, only the first `top`) that have none yet, are older
+// than maxDays, or belong to an airing title whose record is being refetched (`refresh`: ids of the full queue).
+export function planExtra(listed, store, now, top, maxDays = 30, refresh = new Set()) {
   return [...listed.keys()].sort((a, b) => listed.get(b).views - listed.get(a).views || a - b).slice(0, top)
-    .filter((id) => !recs.has(id) || now - recs.get(id)._t > maxDays * DAY);
+    .filter((id) => !store.has(id) || now - store.get(id)._t > maxDays * DAY || (refresh.has(id) && listed.get(id).item.anime_status?.alias !== 'released'));
 }
+export const planRecs = planExtra;
 
 // ---- layout: packs and indexes ----
 
@@ -85,11 +101,15 @@ const bucket = (rows, fileOf, keyOf, valueOf) => {
 
 export const recordPacks = (records) => bucket(records, (r) => P.recordFile(r.anime_url), (r) => r.anime_url, (r) => r);
 export const recsPacks = (recs) => bucket([...recs], ([id]) => P.recsFile(id), ([id]) => id, ([, v]) => v);
+export const videosPacks = (vids) => bucket([...vids], ([id]) => P.videosFile(id), ([id]) => id, ([, v]) => v);
 
 // kp / shikimori / MAL id -> anime_url (the lowest anime_id wins: the first part of a franchise sharing one id).
 export function indexFiles(records) {
   const files = new Map();
   for (const r of [...records].sort((a, b) => b.anime_id - a.anime_id)) {
+    const fi = P.indexFile('id', r.anime_id); // a reload of a title's page keeps only its anime_id
+    if (!files.has(fi)) files.set(fi, {});
+    files.get(fi)[r.anime_id] = r.anime_url;
     for (const [kind, field] of [['kp', 'kp_id'], ['sh', 'shikimori_id'], ['mal', 'myanimelist_id']]) {
       const id = r.remote_ids?.[field];
       if (!(id > 0)) continue;
@@ -129,7 +149,9 @@ function load(out) {
   for (const f of jsonFiles(join(out, 'a'))) for (const rec of Object.values(readJson(f))) have.set(rec.anime_id, { rec, h: state.h[rec.anime_id] });
   const recs = new Map();
   for (const f of jsonFiles(join(out, 'r'))) for (const [id, v] of Object.entries(readJson(f))) recs.set(+id, v);
-  return { have, recs, state };
+  const vids = new Map();
+  for (const f of jsonFiles(join(out, 'v'))) for (const [id, v] of Object.entries(readJson(f))) vids.set(+id, v);
+  return { have, recs, vids, state };
 }
 
 // ---- the API ----
@@ -167,13 +189,13 @@ export function makeApi({ base = 'https://old.yummyani.me/api', rps = 1, fetchIm
 
 // ---- the run ----
 
-// shard {k, n}: only the titles with anime_id % n === k get their record and recommendations fetched (n runs side by side,
+// shard {k, n}: only the titles with anime_id % n === k get their record, recommendations and videos fetched (n runs side by side,
 // each into its own --out, joined by merge()); the listing and the section lists are fetched by every shard.
-export async function run({ api, out, now = Date.now() / 1000, deadline = Infinity, pages = Infinity, recsTop = 4000, urls = [], log = () => {}, clock = Date.now, shard = null }) {
-  const { have, recs, state } = load(out);
-  const stat = { listed: 0, full: 0, recs: 0, left: 0, complete: false, stopped: '' };
+export async function run({ api, out, now = Date.now() / 1000, deadline = Infinity, pages = Infinity, recsTop = Infinity, urls = [], log = () => {}, clock = Date.now, shard = null }) {
+  const { have, recs, vids, state } = load(out);
+  const stat = { listed: 0, full: 0, recs: 0, videos: 0, left: 0, complete: false, stopped: '' };
   const listed = new Map();
-  const dirtyRec = new Set(), dirtyRecs = new Set();
+  const dirtyRec = new Set(), dirtyRecs = new Set(), dirtyVids = new Set();
   let list = {}; // section files built this run
 
   try {
@@ -196,7 +218,7 @@ export async function run({ api, out, now = Date.now() / 1000, deadline = Infini
       if (rows.length < 100) { stat.complete = true; break; }
     }
     stat.listed = listed.size;
-    if (stat.complete) for (const id of [...have.keys()]) if (!listed.has(id)) { have.delete(id); recs.delete(id); } // removed from the site
+    if (stat.complete) for (const id of [...have.keys()]) if (!listed.has(id)) { have.delete(id); recs.delete(id); vids.delete(id); } // removed from the site
     for (const [id, l] of listed) if (l.views) state.views[id] = l.views;
 
     // the accepted edits since the last run (other titles, viewing order... that the listing doesn't show): newest first, stop at the old mark
@@ -208,27 +230,33 @@ export async function run({ api, out, now = Date.now() / 1000, deadline = Infini
     }
     state.editsNext = Math.floor(now);
 
-    // 2. section lists, the season row, random pool: from the listing (random) and 1-2 requests each
+    // 2. section lists, COMPLETE (every page, the plugin's «Ещё» pages through them), cut in files of MIRROR_LIST_CHUNK rows; the season row; the feed
     const feed = (await api('/feed'))?.response?.top_carousel;
-    const jobs = SECTIONS.filter((s) => s.q && !s.random).map((s) => ({ q: s.q, pages: s.max ? Math.ceil(s.max / 100) : 2 }));
-    if (feed?.items?.length) jobs.push({ q: P.seasonQuery(feed), pages: 2 });
+    const jobs = SECTIONS.filter((s) => s.q && !s.random).map((s) => ({ q: s.q, max: s.max || Infinity }));
+    if (feed?.items?.length) jobs.push({ q: P.seasonQuery(feed), max: Infinity });
+    const chunk = P.MIRROR_LIST_CHUNK;
     for (const j of jobs) {
       const rows = [];
-      for (let p = 0; p < j.pages; p++) {
+      for (let p = 0; p < pages && rows.length < j.max; p++) { // --pages caps it for smoke runs
         const r = (await api(`/anime?limit=100&offset=${p * 100}&${j.q}`))?.response || [];
         rows.push(...r);
         if (r.length < 100) break;
       }
-      if (rows.length) list[P.listFile(j.q)] = rows.map(slimItem);
+      rows.length = Math.min(rows.length, j.max);
+      for (let o = 0; o < rows.length; o += chunk) list[P.listFile(j.q, o)] = rows.slice(o, o + chunk).map(slimItem);
     }
     if (feed?.items?.length) list['feed.json'] = { top_carousel: { season: feed.season, year: feed.year, items: feed.items.map(slimItem) } };
 
-    // 3. full records, each popular one followed by its recommendations
-    const wantRecs = new Set(planRecs(listed, recs, now, recsTop));
+    // 3. full records, each followed by its recommendations and videos when those are missing, old, or the title is airing
     const queue = [];
     const queued = new Set();
-    for (const id of planFull(listed, new Map([...have].map(([k, v]) => [k, { rec: v.rec, h: state.h[k] }])), now, 25, forced)) { queue.push(['full', id]); if (wantRecs.delete(id)) queue.push(['recs', id]); }
+    const fullIds = planFull(listed, new Map([...have].map(([k, v]) => [k, { rec: v.rec, h: state.h[k] }])), now, 25, forced);
+    const refresh = new Set(fullIds);
+    const wantRecs = new Set(planExtra(listed, recs, now, recsTop, 30, refresh));
+    const wantVids = new Set(planExtra(listed, vids, now, recsTop, 30, refresh));
+    for (const id of fullIds) { queue.push(['full', id]); if (wantRecs.delete(id)) queue.push(['recs', id]); if (wantVids.delete(id)) queue.push(['videos', id]); }
     for (const id of wantRecs) queue.push(['recs', id]);
+    for (const id of wantVids) queue.push(['videos', id]);
     if (shard) for (let i = queue.length - 1; i >= 0; i--) if (queue[i][1] % shard.n !== shard.k) queue.splice(i, 1);
     stat.left = queue.length;
     for (const [kind, id] of queue) {
@@ -249,6 +277,10 @@ export async function run({ api, out, now = Date.now() / 1000, deadline = Infini
             if (sib && listed.has(v.anime_id) && sib.rec._t < rec._t - 20 * 3600 && !queued.has(v.anime_id)) { queued.add(v.anime_id); queue.push(['full', v.anime_id]); }
           }
         } else log(`no record for ${url}`);
+      } else if (kind === 'videos') {
+        vids.set(id, { v: slimVideos((await api(`/anime/${id}/videos`))?.response), _t: Math.floor(now) });
+        dirtyVids.add(P.videosFile(id));
+        stat.videos++;
       } else {
         const pair = {};
         for (const [key, ai] of [['ai', 'true'], ['users', 'false']]) pair[key] = ((await api(`/anime/${id}/recommendations?from_ai=${ai}`))?.response || []).map(slimItem);
@@ -258,24 +290,25 @@ export async function run({ api, out, now = Date.now() / 1000, deadline = Infini
       }
       stat.left--;
       forced.delete(id);
-      if ((stat.full + stat.recs) % 300 === 0) save(out, have, recs, state, listed, list, now, stat, dirtyRec, dirtyRecs);
+      if ((stat.full + stat.recs + stat.videos) % 300 === 0) save(out, have, recs, vids, state, listed, list, now, stat, dirtyRec, dirtyRecs, dirtyVids);
     }
     if (!stat.stopped && !forced.size) state.edits = state.editsNext; // all edited titles refetched: the mark moves
   } catch (e) {
     if (!(e instanceof Fatal)) throw e;
     stat.stopped = e.message;
   }
-  save(out, have, recs, state, listed, list, now, stat, dirtyRec, dirtyRecs);
+  save(out, have, recs, vids, state, listed, list, now, stat, dirtyRec, dirtyRecs, dirtyVids);
   return stat;
 }
 
 // The shards' --out folders joined into one: the newest record of a title wins, every file written again.
 export function merge(out, dirs, now = Date.now() / 1000) {
-  const have = new Map(), recs = new Map(), state = { v: 1, h: {}, views: {} };
+  const have = new Map(), recs = new Map(), vids = new Map(), state = { v: 1, h: {}, views: {} };
   for (const d of dirs) {
     const s = load(d);
     for (const [id, v] of s.have) if (!have.has(id) || (have.get(id).rec._t || 0) < (v.rec._t || 0)) { have.set(id, v); state.h[id] = s.state.h[id]; }
     for (const [id, v] of s.recs) if (!recs.has(id) || (recs.get(id)._t || 0) < (v._t || 0)) recs.set(id, v);
+    for (const [id, v] of s.vids) if (!vids.has(id) || (vids.get(id)._t || 0) < (v._t || 0)) vids.set(id, v);
     Object.assign(state.views, s.state.views);
     if (s.state.edits && !(state.edits >= s.state.edits)) state.edits = s.state.edits;
   }
@@ -284,11 +317,11 @@ export function merge(out, dirs, now = Date.now() / 1000) {
   if (existsSync(join(dirs[0], 'feed.json'))) list['feed.json'] = readJson(join(dirs[0], 'feed.json'));
   const all = { has: () => true, clear() {} };
   const stat = { listed: have.size, left: 0, complete: true };
-  save(out, have, recs, state, new Map(), list, now, stat, all, all);
+  save(out, have, recs, vids, state, new Map(), list, now, stat, all, all, all);
   return stat;
 }
 
-function save(out, have, recs, state, listed, list, now, stat, dirtyRec, dirtyRecs) {
+function save(out, have, recs, vids, state, listed, list, now, stat, dirtyRec, dirtyRecs, dirtyVids) {
   const records = [...have.values()].map((v) => v.rec);
   const touched = (packs, dirty, dir) => {
     // a packs file is rewritten when one of its entries changed; a removed title leaves no stale file behind
@@ -299,6 +332,7 @@ function save(out, have, recs, state, listed, list, now, stat, dirtyRec, dirtyRe
   };
   touched(recordPacks(records), dirtyRec, 'a');
   touched(recsPacks(recs), dirtyRecs, 'r');
+  touched(videosPacks(vids), dirtyVids, 'v');
   for (const dir of ['i', 's', 'l']) for (const f of jsonFiles(join(out, dir))) rmSync(f);
   const views = (r) => state.views[r.anime_id] || 0;
   for (const files of [indexFiles(records), searchFiles(records, views)]) for (const [f, v] of files) writeJson(join(out, f), v);
@@ -308,7 +342,7 @@ function save(out, have, recs, state, listed, list, now, stat, dirtyRec, dirtyRe
   writeJson(join(out, 'random.json'), pool);
   writeJson(join(out, 'state.json'), state);
   writeJson(join(out, 'manifest.json'), { v: 1, generatedAt: Math.floor(now), listed: stat.listed || records.length, records: records.length,
-    recs: recs.size, pending: stat.left, complete: stat.complete && stat.left === 0, stopped: stat.stopped || undefined });
+    recs: recs.size, videos: vids.size, pending: stat.left, complete: stat.complete && stat.left === 0, stopped: stat.stopped || undefined });
 }
 
 // ---- CLI ----
@@ -318,11 +352,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const out = arg('out');
   if (arg('merge')) { console.log(JSON.stringify(merge(out, arg('merge').split(',')))); process.exit(0); }
   const sh = /^(\d+)\/(\d+)$/.exec(arg('shard', '') || '');
-  if (!out) { console.error('usage: node tools/yani-mirror.mjs --out DIR [--max-minutes 300] [--pages N] [--recs-top 4000] [--rps 1]'); process.exit(2); }
+  if (!out) { console.error('usage: node tools/yani-mirror.mjs --out DIR [--max-minutes 300] [--pages N] [--recs-top N] [--rps 1]'); process.exit(2); }
   const log = (m) => console.error(new Date().toISOString().slice(11, 19), m);
   const api = makeApi({ base: arg('base', 'https://old.yummyani.me/api'), rps: +arg('rps', 1), log });
   const deadline = Date.now() / 1000 + 60 * +arg('max-minutes', 300);
-  const stat = await run({ api, out, deadline, urls: arg('urls', '').split(',').filter(Boolean), pages: +arg('pages', Infinity), recsTop: +arg('recs-top', 4000), log, shard: sh ? { k: +sh[1], n: +sh[2] } : null });
+  const stat = await run({ api, out, deadline, urls: arg('urls', '').split(',').filter(Boolean), pages: +arg('pages', Infinity), recsTop: +arg('recs-top', Infinity), log, shard: sh ? { k: +sh[1], n: +sh[2] } : null });
   console.log(JSON.stringify(stat));
   // a run that fetched nothing because the API refused it fails the job; running out of time is normal
   process.exit(stat.stopped && stat.stopped !== 'time budget' && !stat.listed ? 3 : 0);

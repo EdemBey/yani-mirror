@@ -3,21 +3,23 @@ import assert from 'node:assert';
 import { mkdtempSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { P, SECTIONS, slimItem, slimRecord, listHash, planFull, planRecs, indexFiles, searchFiles, recordPacks, run, makeApi, merge } from './yani-mirror.mjs';
+import { P, SECTIONS, slimItem, slimRecord, listHash, planFull, planRecs, slimVideos, indexFiles, searchFiles, recordPacks, run, makeApi, merge } from './yani-mirror.mjs';
 
 // ---- plugin side: which file answers which call ----
 const plan = P.mirrorPlan;
 assert.deepStrictEqual(plan('/anime/mushoku?need_videos=false'), { kind: 'record', file: P.recordFile('mushoku'), key: 'mushoku' });
 assert.match(P.recordFile('mushoku'), /^a\/\d{3}\.json$/);
-assert.strictEqual(plan('/anime/123?need_videos=false'), null); // numeric ids: live only
-assert.deepStrictEqual(plan('/anime/1255/recommendations?from_ai=false'), { kind: 'recs', file: 'r/' + P.pad(1255 % 256, 3) + '.json', key: '1255', ai: false });
+assert.deepStrictEqual(plan('/anime/123?need_videos=false'), { kind: 'index', file: 'i/id/23.json', key: '123', one: true }); // a reload keeps only the id
+assert.deepStrictEqual(plan('/anime/1255/videos'), { kind: 'videos', file: 'v/' + P.pad(1255 % 1024, 4) + '.json', key: '1255' });
+assert.deepStrictEqual(plan('/anime/1255/recommendations?from_ai=false'), { kind: 'recs', file: 'r/' + P.pad(1255 % 1024, 4) + '.json', key: '1255', ai: false });
 assert.deepStrictEqual(plan('/anime?limit=1&kp_ids=1316571'), { kind: 'index', file: 'i/kp/71.json', key: '1316571' });
 assert.strictEqual(plan('/anime?limit=1&shikimori_ids=39535').file, 'i/sh/35.json');
 assert.strictEqual(plan('/anime?limit=1&mal_ids=39535').file, 'i/mal/35.json');
 assert.strictEqual(plan('/anime?limit=1&kp_ids=0'), null);
 assert.deepStrictEqual(plan('/anime?limit=1&sort=random'), { kind: 'random', file: 'random.json', limit: 1 });
 assert.deepStrictEqual(plan('/anime?limit=20&offset=40&status=ongoing&sort=views&sort_forward=false'),
-  { kind: 'list', file: 'l/status-ongoing-sort-views-sort_forward-false.json', limit: 20, offset: 40 });
+  { kind: 'list', file: 'l/status-ongoing-sort-views-sort_forward-false.0.json', limit: 20, offset: 40 });
+assert.strictEqual(plan('/anime?limit=20&offset=140&status=ongoing&sort=views&sort_forward=false').file, 'l/status-ongoing-sort-views-sort_forward-false.1.json');
 assert.strictEqual(plan('/feed').file, 'feed.json');
 assert.strictEqual(plan('/anime?limit=5&q=frieren'), null);
 const s = plan('/search?limit=10&q=' + encodeURIComponent('Mushoku Tensei'));
@@ -26,19 +28,13 @@ assert.strictEqual(s.file, 's/' + '006d' + '0075' + '0073' + '.json'); // "mus"
 assert.strictEqual(plan('/search?limit=10&q=ab'), null);
 assert.strictEqual(P.normTitle('Ёж: № 2!'), 'еж2');
 // every SECTIONS query the menu uses (and the season row) has a list file the crawler writes
-for (const sec of SECTIONS.filter((x) => x.q && !x.random)) assert.match(plan(`/anime?limit=20&${sec.q}`).file, /^l\/.+\.json$/);
+for (const sec of SECTIONS.filter((x) => x.q && !x.random)) assert.match(plan(`/anime?limit=20&${sec.q}`).file, /^l\/.+\.0\.json$/);
 assert.strictEqual(P.seasonQuery({ season: 4, year: 26 }), 'season=4&from_year=2026&to_year=2026&sort=views&sort_forward=false');
 // shards are balanced enough: 3000 urls over 512 shards, none above 3x the mean
 const load = {};
 for (let i = 0; i < 3000; i++) { const f = P.recordFile('title-number-' + i); load[f] = (load[f] || 0) + 1; }
 assert(Math.max(...Object.values(load)) < 3 * 3000 / 512 + 6, 'uneven shards');
-// freshness: an airing title's record expires after 36 h, a finished one after 40 days
 const now = 1e9;
-assert(P.mirrorFresh({ _t: now - 3600, anime_status: { alias: 'ongoing' } }, now));
-assert(!P.mirrorFresh({ _t: now - 40 * 3600, anime_status: { alias: 'ongoing' } }, now));
-assert(P.mirrorFresh({ _t: now - 30 * 86400, anime_status: { alias: 'released' } }, now));
-assert(!P.mirrorFresh({ _t: now - 41 * 86400, anime_status: { alias: 'released' } }, now));
-assert(!P.mirrorFresh(undefined, now));
 
 // ---- fixtures: API-shaped rows ----
 const row = (id, o = {}) => ({ anime_id: id, anime_url: 'url-' + id, title: 'Title ' + id, description: 'long text', poster: { big: '//p/' + id + '.jpg', small: 'x' },
@@ -48,10 +44,14 @@ const full = (id, o = {}) => ({ ...row(id), other_titles: ['Alt ' + id, 'Mushoku
   viewing_order: [{ ...row(1), data: { text: 'adaptation', id: 3 }, user: { x: 1 } }, { ...row(2), data: { text: 'sequel' } }], ...o });
 
 // compaction keeps what the plugin reads and nothing else
-const slim = slimRecord(full(2), 1000);
-assert.deepStrictEqual(Object.keys(slim).sort(), ['_t', 'anime_id', 'anime_status', 'anime_url', 'episodes', 'other_titles', 'poster', 'rating', 'remote_ids', 'title', 'type', 'viewing_order', 'year']);
+const slim = slimRecord(full(2, { creators: [1], random_screenshots: [], studios: [{ id: 4, title: 'S', uri: 'x' }], min_age: { value: 2, title: 'PG', title_long: 'long' }, duration: 24, original: 'Manga' }), 1000);
+assert.deepStrictEqual(Object.keys(slim).sort(), ['_t', 'anime_id', 'anime_status', 'anime_url', 'description', 'duration', 'episodes', 'genres', 'min_age', 'original', 'other_titles', 'poster', 'rating', 'remote_ids', 'season', 'studios', 'title', 'type', 'viewing_order', 'views', 'year']);
+assert.deepStrictEqual(slim.studios, [{ id: 4, title: 'S' }]);
+assert.strictEqual(slim.description, 'long text');
+assert.strictEqual(slim.viewing_order[0].data.text, 'adaptation');
+assert.deepStrictEqual(slimVideos([{ number: 1, index: 1, duration: 9, iframe_url: 'x', data: { player: 'Плеер Kodik', dubbing: 'A', player_id: 2 }, skips: { opening: { time: 1, length: 2 }, ending: null }, views: 5 },
+  { number: 1, data: { player: 'Плеер Aksor', dubbing: 'A' }, skips: {} }]), [{ number: '1', index: 1, duration: 9, data: { player: 'Плеер Kodik', dubbing: 'A' }, skips: { opening: { time: 1, length: 2 }, ending: null } }]);
 assert.deepStrictEqual(slim.remote_ids, { kp_id: 20, myanimelist_id: 2, shikimori_id: 2 });
-assert.deepStrictEqual(slim.viewing_order[0].data, { text: 'adaptation' });
 assert.strictEqual(slim.rating, 7.12);
 assert.strictEqual(slimItem(row(3)).description, undefined);
 
@@ -66,6 +66,10 @@ assert.deepStrictEqual(planFull(listed, have, now), [6, 2, 5, 4]);
 assert.strictEqual(listHash(row(1)), listHash(row(1, { views: 1, rating: { average: 1 } })));
 assert.notStrictEqual(listHash(row(1)), listHash(row(1, { title: 'Renamed' })));
 assert.deepStrictEqual(planRecs(listed, new Map([[6, { _t: now }], [5, { _t: now - 40 * 86400 }]]), now, 3), [5, 4]);
+assert.deepStrictEqual(planRecs(listed, new Map([[6, { _t: now }], [5, { _t: now }], [4, { _t: now }]]), now, 3), []);
+// an airing title is refreshed with its record; a finished one is not
+assert.deepStrictEqual(planRecs(listed, new Map([[6, { _t: now }], [5, { _t: now }], [4, { _t: now }]]), now, 3, 30, new Set([4, 5])), [5]);
+assert.strictEqual(planRecs(listed, new Map(), now, Infinity).length, 6); // no cap by default
 
 // indexes: lowest anime_id owns a shared kp id; search rows per title prefix, popular first
 const recs = [slimRecord(full(7, { remote_ids: { kp_id: 77, shikimori_id: 7, myanimelist_id: 7 } }), now), slimRecord(full(8, { remote_ids: { kp_id: 77, shikimori_id: 8, myanimelist_id: 8 } }), now)];
@@ -87,35 +91,40 @@ const fake = (n, { ban = false, onlyUntil = Infinity } = {}) => async (path) => 
   if ((m = /^\/anime\?limit=100&offset=(\d+)&sort=id/.exec(path))) return { response: Array.from({ length: n }, (_, i) => row(i + 1)).slice(+m[1], +m[1] + 100) };
   if ((m = /^\/anime\/(url-\d+)\?need/.exec(path))) return +m[1].slice(4) > onlyUntil ? null : { response: full(+m[1].slice(4)) };
   if (/recommendations/.test(path)) return { response: [row(1), row(2)] };
+  if (/^\/anime\/\d+\/videos$/.test(path)) return { response: [{ number: 1, data: { player: 'Kodik', dubbing: 'D' }, skips: { opening: null, ending: null } }, { number: 1, data: { player: 'Other' }, skips: {} }] };
   if (path === '/feed') return { response: { top_carousel: { season: 4, year: 26, items: [row(1)] } } };
-  if (path.startsWith('/anime?limit=100')) return { response: [row(1), row(2)] };
+  if (path.startsWith('/anime?limit=100')) { const o = +/offset=(\d+)/.exec(path)[1]; return { response: Array.from({ length: o === 0 ? 100 : o === 100 ? 30 : 0 }, (_, i) => row(o + i + 1)) }; } // a list of 130 rows
   if (path.startsWith('/edits')) return { response: [] };
   throw new Error('unexpected ' + path);
 };
 const out = mkdtempSync(join(tmpdir(), 'yani-'));
 // run 1: the time budget ends it after 3 fetches
 let ticks = 0;
-const r1 = await run({ api: fake(250), out, now: 5000, recsTop: 2, clock: () => (ticks++ < 4 ? 0 : 1e9) , deadline: 1 });
+const r1 = await run({ api: fake(250), out, now: 5000, clock: () => (ticks++ < 4 ? 0 : 1e9) , deadline: 1 });
 assert.strictEqual(r1.listed, 250);
 assert.strictEqual(r1.stopped, 'time budget');
 const m1 = JSON.parse(readFileSync(join(out, 'manifest.json'), 'utf8'));
 assert(m1.pending > 200 && !m1.complete, 'unfinished run says so');
 // run 2: continues where it stopped, fetches only what is missing
 calls.length = 0;
-const r2 = await run({ api: fake(250), out, now: 5100, recsTop: 2 });
+const r2 = await run({ api: fake(250), out, now: 5100 });
 assert.strictEqual(r2.stopped, '');
 const fetchedFull = calls.filter((c) => c.includes('need_videos')).length;
 assert.strictEqual(fetchedFull, 250 - r1.full);
 const m2 = JSON.parse(readFileSync(join(out, 'manifest.json'), 'utf8'));
-assert.deepStrictEqual([m2.records, m2.complete, m2.recs], [250, true, 2]);
-for (const f of ['feed.json', 'random.json', P.listFile(SECTIONS[1].q), P.indexFile('kp', 10), P.recsFile(1)]) assert(existsSync(join(out, f)), f);
+assert.deepStrictEqual([m2.records, m2.complete, m2.recs, m2.videos], [250, true, 250, 250]); // recs and videos for EVERY title
+for (const f of ['feed.json', 'random.json', P.listFile(SECTIONS[1].q, 0), P.listFile(SECTIONS[1].q, 100), P.indexFile('kp', 10), P.indexFile('id', 10), P.recsFile(1), P.videosFile(1), P.videosFile(250)]) assert(existsSync(join(out, f)), f);
+assert(!existsSync(join(out, P.listFile(SECTIONS[1].q, 200))));
+assert.strictEqual(JSON.parse(readFileSync(join(out, P.listFile(SECTIONS[1].q, 100)), 'utf8')).length, 30); // the whole list, not its head
+assert.strictEqual(JSON.parse(readFileSync(join(out, P.listFile(SECTIONS.find((x) => x.max).q, 0)), 'utf8')).length, 100); // «Топ 100»: capped at max
+assert.deepStrictEqual(JSON.parse(readFileSync(join(out, P.videosFile(1)), 'utf8'))[1].v.map((v) => v.data.player), ['Kodik']); // slimmed to Kodik uploads
 // run 3 a day later: nothing changed, released titles are not refetched
 calls.length = 0;
-const r3 = await run({ api: fake(250), out, now: 5200 + 86400, recsTop: 2 });
+const r3 = await run({ api: fake(250), out, now: 5200 + 86400 });
 assert.strictEqual(calls.filter((c) => c.includes('need_videos')).length, 0);
 assert.strictEqual(r3.full, 0);
 // a title that vanished from the listing leaves the mirror
-const r4 = await run({ api: fake(249), out, now: 5300 + 86400, recsTop: 2 });
+const r4 = await run({ api: fake(249), out, now: 5300 + 86400 });
 assert.strictEqual(JSON.parse(readFileSync(join(out, 'manifest.json'), 'utf8')).records, 249);
 assert(r4.complete);
 
@@ -124,7 +133,7 @@ const shardDirs = [0, 1, 2].map(() => mkdtempSync(join(tmpdir(), 'yani-sh-')));
 let shardFull = 0;
 for (let k = 0; k < 3; k++) {
   calls.length = 0;
-  const r = await run({ api: fake(250), out: shardDirs[k], now: 7000, recsTop: 2, shard: { k, n: 3 } });
+  const r = await run({ api: fake(250), out: shardDirs[k], now: 7000, shard: { k, n: 3 } });
   const ids = calls.filter((c) => c.includes('need_videos')).length;
   assert(ids > 70 && ids < 95, 'a shard fetches about a third: ' + ids);
   shardFull += r.full;
@@ -133,11 +142,11 @@ assert.strictEqual(shardFull, 250);
 const joined = mkdtempSync(join(tmpdir(), 'yani-join-'));
 merge(joined, shardDirs, 7100);
 const mj = JSON.parse(readFileSync(join(joined, 'manifest.json'), 'utf8'));
-assert.deepStrictEqual([mj.records, mj.complete, mj.recs], [250, true, 2]);
-for (const f of ['feed.json', 'random.json', P.listFile(SECTIONS[1].q), P.indexFile('kp', 10), P.recsFile(1)]) assert(existsSync(join(joined, f)), 'joined ' + f);
+assert.deepStrictEqual([mj.records, mj.complete, mj.recs, mj.videos], [250, true, 250, 250]);
+for (const f of ['feed.json', 'random.json', P.listFile(SECTIONS[1].q, 0), P.listFile(SECTIONS[1].q, 100), P.indexFile('kp', 10), P.recsFile(1), P.videosFile(1)]) assert(existsSync(join(joined, f)), 'joined ' + f);
 // the joined folder carries on as a plain run: nothing left to fetch
 calls.length = 0;
-await run({ api: fake(250), out: joined, now: 7200, recsTop: 2 });
+await run({ api: fake(250), out: joined, now: 7200 });
 assert.strictEqual(calls.filter((c) => c.includes('need_videos')).length, 0);
 
 // ---- the API client: 1 req/s, backs off on 5xx, a ban stops it at once ----
