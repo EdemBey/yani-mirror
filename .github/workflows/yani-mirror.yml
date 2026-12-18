@@ -83,6 +83,7 @@ jobs:
         run: |
           cd data
           rm -f .git
+          touch .nojekyll # Pages serves the files as they are
           git init -q -b yani-data
           git config user.name "yani-mirror"
           git config user.email "yani-mirror@users.noreply.github.com"
