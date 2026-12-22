@@ -52,7 +52,8 @@ jobs:
 
       # Optional: the WAF bans datacentre IPs. wgcf registers a free WARP account, wireproxy turns the WireGuard
       # profile into a local HTTP proxy, Node 24 follows HTTPS_PROXY with NODE_USE_ENV_PROXY=1. Enabled by the
-      # `warp` input or by the repository variable YANI_WARP=1 (for the scheduled runs).
+      # `warp` input or by the repository variable YANI_WARP=1 (scheduled runs; unset since 2026-12-22: the
+      # WARP handshake stopped completing from the runners, and the crawl goes direct).
       - name: Cloudflare WARP
         id: warp
         if: ${{ inputs.warp || vars.YANI_WARP == '1' }}
@@ -82,6 +83,12 @@ jobs:
       - name: Publish to yani-data
         run: |
           cd data
+          # Nothing new besides state.json and manifest.json (their marks and generatedAt move every run): the published copy stays, no Pages rebuild.
+          # Skipping state.json only makes the next run recheck those edits.
+          if [ -e .git ] && git add -A && git diff --cached --quiet -- . ':(exclude)state.json' ':(exclude)manifest.json'; then
+            echo "no changes in the data: nothing published"
+            exit 0
+          fi
           rm -f .git
           touch .nojekyll # Pages serves the files as they are
           git init -q -b yani-data
