@@ -55,20 +55,23 @@ assert.deepStrictEqual(slim.remote_ids, { kp_id: 20, myanimelist_id: 2, shikimor
 assert.strictEqual(slim.rating, 7.12);
 assert.strictEqual(slimItem(row(3)).description, undefined);
 
-// diffing: new first, then changed/edited, then airing > 20 h, then stale; popular first
+// diffing: new first, then changed/edited, then airing > 20 h, then released > 90 days; popular first
 const listed = new Map([1, 2, 3, 4, 5, 6].map((id) => [id, { item: slimItem(row(id, id === 5 ? { anime_status: { alias: 'ongoing' } } : {})), h: listHash(row(id)), views: 100 * id }]));
 const rec = (t, st = 'released') => ({ rec: { _t: t, anime_status: { alias: st } }, h: '' });
 const have = new Map([[1, { ...rec(now), h: listHash(row(1)) }], [2, { ...rec(now), h: 'old' }], [3, { ...rec(now), h: listHash(row(3)) }],
-  [4, { ...rec(now - 30 * 86400), h: listHash(row(4)) }], [5, { ...rec(now - 21 * 3600, 'ongoing'), h: listHash(row(5)) }]]);
-assert.deepStrictEqual(planFull(listed, have, now, 25, new Set([3])), [6, 3, 2, 5, 4]);
+  [4, { ...rec(now - 91 * 86400), h: listHash(row(4)) }], [5, { ...rec(now - 21 * 3600, 'ongoing'), h: listHash(row(5)) }]]);
+assert.deepStrictEqual(planFull(listed, have, now, 90, new Set([3])), [6, 3, 2, 5, 4]);
 assert.deepStrictEqual(planFull(listed, have, now), [6, 2, 5, 4]);
 // list rows that only moved views/rating are not a change
 assert.strictEqual(listHash(row(1)), listHash(row(1, { views: 1, rating: { average: 1 } })));
 assert.notStrictEqual(listHash(row(1)), listHash(row(1, { title: 'Renamed' })));
 assert.deepStrictEqual(planRecs(listed, new Map([[6, { _t: now }], [5, { _t: now - 40 * 86400 }]]), now, 3), [5, 4]);
 assert.deepStrictEqual(planRecs(listed, new Map([[6, { _t: now }], [5, { _t: now }], [4, { _t: now }]]), now, 3), []);
-// an airing title is refreshed with its record; a finished one is not
-assert.deepStrictEqual(planRecs(listed, new Map([[6, { _t: now }], [5, { _t: now }], [4, { _t: now }]]), now, 3, 30, new Set([4, 5])), [5]);
+assert.deepStrictEqual(planRecs(listed, new Map([[6, { _t: now - 89 * 86400 }], [5, { _t: now }], [4, { _t: now - 91 * 86400 }]]), now, 3), [4]); // released: 90 days
+assert.deepStrictEqual(planRecs(listed, new Map([[6, { _t: now }], [5, { _t: now }], [4, { _t: now }]]), now, 3, new Set([5])), [5]);
+// an announced title waits a week
+const soon = new Map([[1, { item: slimItem(row(1, { anime_status: { alias: 'announcement' } })), h: 'x', views: 1 }]]);
+for (const [days, want] of [[6, []], [8, [1]]]) assert.deepStrictEqual(planFull(soon, new Map([[1, { ...rec(now - days * 86400), h: 'x' }]]), now), want);
 assert.strictEqual(planRecs(listed, new Map(), now, Infinity).length, 6); // no cap by default
 
 // indexes: lowest anime_id owns a shared kp id; search rows per title prefix, popular first
@@ -142,6 +145,17 @@ assert.strictEqual(r6.complete, false);
 const r7 = await run({ api: fake(0), out: capOut, now: 6200 });
 assert.strictEqual(r7.complete, false);
 assert(JSON.parse(readFileSync(join(capOut, 'manifest.json'), 'utf8')).records >= 349);
+
+// what a day later refetches: airing = record + videos, no recommendations; the day it finishes, the same once more; then nothing
+const airOut = mkdtempSync(join(tmpdir(), 'yani-air-'));
+const airing = (st) => async (path) => {
+  const r = await fake(3)(path), set = (a) => (a.anime_id === 3 ? { ...a, anime_status: { alias: st } } : a);
+  return Array.isArray(r?.response) ? { response: r.response.map(set) } : r?.response?.anime_id ? { response: set(r.response) } : r;
+};
+for (const [day, st, want] of [[0, 'ongoing', [3, 3, 3]], [1, 'ongoing', [1, 0, 1]], [2, 'released', [1, 0, 1]], [3, 'released', [0, 0, 0]]]) {
+  const r = await run({ api: airing(st), out: airOut, now: 8000 + day * 86400 });
+  assert.deepStrictEqual([r.full, r.recs, r.videos], want, 'day ' + day);
+}
 
 // ---- three shards side by side, then joined: the same mirror as one run ----
 const shardDirs = [0, 1, 2].map(() => mkdtempSync(join(tmpdir(), 'yani-sh-')));
