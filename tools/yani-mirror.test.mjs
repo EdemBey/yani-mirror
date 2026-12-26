@@ -84,11 +84,15 @@ assert.strictEqual(recordPacks(recs).size >= 1, true);
 
 // ---- a run against a fake API: resumable, gentle, stops on a ban ----
 const calls = [];
-const fake = (n, { ban = false, onlyUntil = Infinity } = {}) => async (path) => {
+const fake = (n, { ban = false, onlyUntil = Infinity, cap = Infinity, noUrl = 0 } = {}) => async (path) => {
   calls.push(path);
   if (ban) throw Object.assign(new Error('403'), { name: 'Fatal' });
   let m;
-  if ((m = /^\/anime\?limit=100&offset=(\d+)&sort=id/.exec(path))) return { response: Array.from({ length: n }, (_, i) => row(i + 1)).slice(+m[1], +m[1] + 100) };
+  if ((m = /^\/anime\?limit=100&offset=(\d+)&sort=id&sort_forward=(\w+)/.exec(path))) {
+    const rows = Array.from({ length: n }, (_, i) => row(i + 1, i + 1 === noUrl ? { anime_url: '' } : {}));
+    return { response: (m[2] === 'true' ? rows : rows.reverse()).slice(0, cap).slice(+m[1], +m[1] + 100) };
+  }
+  if (path === '/anime/?need_videos=false') return { response: [row(1)] }; // no url: the API answers with the catalogue
   if ((m = /^\/anime\/(url-\d+)\?need/.exec(path))) return +m[1].slice(4) > onlyUntil ? null : { response: full(+m[1].slice(4)) };
   if (/recommendations/.test(path)) return { response: [row(1), row(2)] };
   if (/^\/anime\/\d+\/videos$/.test(path)) return { response: [{ number: 1, data: { player: 'Kodik', dubbing: 'D' }, skips: { opening: null, ending: null } }, { number: 1, data: { player: 'Other' }, skips: {} }] };
@@ -127,6 +131,17 @@ assert.strictEqual(r3.full, 0);
 const r4 = await run({ api: fake(249), out, now: 5300 + 86400 });
 assert.strictEqual(JSON.parse(readFileSync(join(out, 'manifest.json'), 'utf8')).records, 249);
 assert(r4.complete);
+
+// the API stops at row `cap`: the newest titles are listed from the other end; a row without a url is left out
+const capOut = mkdtempSync(join(tmpdir(), 'yani-cap-'));
+const r5 = await run({ api: fake(350, { cap: 200, noUrl: 7 }), out: capOut, now: 6000 });
+assert.deepStrictEqual([r5.listed, r5.full, r5.complete], [349, 349, true]);
+// more titles than both ends reach, or an empty answer: incomplete, and nothing is removed
+const r6 = await run({ api: fake(500, { cap: 200 }), out: capOut, now: 6100 });
+assert.strictEqual(r6.complete, false);
+const r7 = await run({ api: fake(0), out: capOut, now: 6200 });
+assert.strictEqual(r7.complete, false);
+assert(JSON.parse(readFileSync(join(capOut, 'manifest.json'), 'utf8')).records >= 349);
 
 // ---- three shards side by side, then joined: the same mirror as one run ----
 const shardDirs = [0, 1, 2].map(() => mkdtempSync(join(tmpdir(), 'yani-sh-')));
