@@ -64,26 +64,28 @@ export const listHash = (a) => createHash('sha1').update(JSON.stringify([a.title
 
 // ---- what to fetch this run ----
 
+const status = (r) => r.anime_status?.alias;
+
 // listed: Map id -> {item, h, views}; have: Map id -> {rec, h} (previous run); returns ids ordered by priority:
-// new first, then changed (a listing field moved, or the moderation log shows an accepted edit: `forced`), then airing/announced records older than 20 h, then anything older than staleDays. Popular first inside a group.
-export function planFull(listed, have, now, staleDays = 25, forced = new Set()) {
+// new first, then changed (a listing field moved, or the moderation log shows an accepted edit: `forced`), then airing records older than 20 h and announced ones older than a week (going on air shows in the listing), then released ones older than staleDays. Popular first inside a group.
+export function planFull(listed, have, now, staleDays = 90, forced = new Set()) {
+  const maxAge = { released: staleDays * DAY, announcement: 7 * DAY };
   const groups = [[], [], [], []];
   for (const [id, l] of listed) {
     const h = have.get(id);
     if (!h || !h.rec) groups[0].push(id);
     else if (h.h !== l.h || forced.has(id)) groups[1].push(id);
-    else if (l.item.anime_status?.alias !== 'released' && now - h.rec._t > 20 * 3600) groups[2].push(id);
-    else if (now - h.rec._t > staleDays * DAY) groups[3].push(id);
+    else if (now - h.rec._t > (maxAge[status(l.item)] ?? 20 * 3600)) groups[status(l.item) === 'released' ? 3 : 2].push(id);
   }
   const views = (id) => listed.get(id).views;
   return groups.flatMap((g) => g.sort((a, b) => views(b) - views(a) || a - b));
 }
 
 // Recommendations and videos (`store`: id -> {_t}): ids (most viewed first, only the first `top`) that have none yet, are older
-// than maxDays, or belong to an airing title whose record is being refetched (`refresh`: ids of the full queue).
-export function planExtra(listed, store, now, top, maxDays = 30, refresh = new Set()) {
+// than 90 days (30 when the title is not released yet), or are in `refresh`.
+export function planExtra(listed, store, now, top, refresh = new Set()) {
   return [...listed.keys()].sort((a, b) => listed.get(b).views - listed.get(a).views || a - b).slice(0, top)
-    .filter((id) => !store.has(id) || now - store.get(id)._t > maxDays * DAY || (refresh.has(id) && listed.get(id).item.anime_status?.alias !== 'released'));
+    .filter((id) => !store.has(id) || now - store.get(id)._t > (status(listed.get(id).item) === 'released' ? 90 : 30) * DAY || refresh.has(id));
 }
 export const planRecs = planExtra;
 
@@ -260,13 +262,14 @@ export async function run({ api, out, now = Date.now() / 1000, deadline = Infini
     }
     if (feed?.items?.length) list['feed.json'] = { top_carousel: { season: feed.season, year: feed.year, items: feed.items.map(slimItem) } };
 
-    // 3. full records, each followed by its recommendations and videos when those are missing, old, or the title is airing
+    // 3. full records, each followed by its recommendations and videos when those are missing or old (videos: also when the title is airing)
     const queue = [];
     const queued = new Set();
-    const fullIds = planFull(listed, new Map([...have].map(([k, v]) => [k, { rec: v.rec, h: state.h[k] }])), now, 25, forced);
-    const refresh = new Set(fullIds);
-    const wantRecs = new Set(planExtra(listed, recs, now, recsTop, 30, refresh));
-    const wantVids = new Set(planExtra(listed, vids, now, recsTop, 30, refresh));
+    const fullIds = planFull(listed, new Map([...have].map(([k, v]) => [k, { rec: v.rec, h: state.h[k] }])), now, 90, forced);
+    // videos go with the record while a title airs, and once more when it has finished (the last episodes' skip timings)
+    const refresh = new Set(fullIds.filter((id) => status(listed.get(id).item) !== 'released' || (have.has(id) && status(have.get(id).rec) !== 'released')));
+    const wantRecs = new Set(planExtra(listed, recs, now, recsTop));
+    const wantVids = new Set(planExtra(listed, vids, now, recsTop, refresh));
     for (const id of fullIds) { queue.push(['full', id]); if (wantRecs.delete(id)) queue.push(['recs', id]); if (wantVids.delete(id)) queue.push(['videos', id]); }
     for (const id of wantRecs) queue.push(['recs', id]);
     for (const id of wantVids) queue.push(['videos', id]);
