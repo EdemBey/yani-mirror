@@ -211,11 +211,24 @@ export async function run({ api, out, now = Date.now() / 1000, deadline = Infini
         listed.set(a.anime_id, { item: slimItem(a), h: listHash(a), views: a.views || 0 });
         for (const v of a.viewing_order || []) if (!seen.has(v.anime_url)) { seen.add(v.anime_url); todo.push(v.anime_url); }
       }
-    } else for (let page = 0; page < pages; page++) {
-      const json = await api(`/anime?limit=100&offset=${page * 100}&sort=id&sort_forward=true`);
-      const rows = json?.response || [];
-      for (const a of rows) listed.set(a.anime_id, { item: slimItem(a), h: listHash(a), views: a.views || 0 });
-      if (rows.length < 100) { stat.complete = true; break; }
+    } else {
+      // a row without anime_url has no page: the plugins can't open it, and `/anime/` + '' answers with the catalogue
+      const add = (rows) => { for (const a of rows) if (a.anime_url) listed.set(a.anime_id, { item: slimItem(a), h: listHash(a), views: a.views || 0 }); };
+      const list = async (page, forward) => (await api(`/anime?limit=100&offset=${page * 100}&sort=id&sort_forward=${forward}`))?.response || [];
+      let ended = false;
+      for (let page = 0; page < pages && !ended; page++) {
+        const rows = await list(page, true);
+        add(rows);
+        ended = rows.length < 100;
+      }
+      // the API serves no row past 20000: the newest ones come from the other end, down to a title already listed.
+      // shortcut: reaches 40000 titles, past that the listing stays incomplete (nothing is removed) and needs a split by year
+      if (ended) for (let page = 0; ; page++) {
+        const rows = await list(page, false);
+        stat.complete = rows.some((a) => listed.has(a.anime_id));
+        add(rows);
+        if (stat.complete || rows.length < 100) break;
+      }
     }
     stat.listed = listed.size;
     if (stat.complete) for (const id of [...have.keys()]) if (!listed.has(id)) { have.delete(id); recs.delete(id); vids.delete(id); } // removed from the site
